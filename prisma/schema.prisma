@@ -1,0 +1,96 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Event {
+  id        Int      @id @default(autoincrement())
+  eventType String
+  eventData String   @db.Text
+  createdAt DateTime @default(now())
+  expiresAt DateTime?
+  
+  // Audit fields
+  publishedBy String?
+  traceId     String?
+  
+  deadLetterEvents DeadLetterEvent[]
+  auditLogs        AuditLog[]
+
+  @@index([createdAt])
+  @@index([eventType])
+  @@index([expiresAt])
+}
+
+model Subscriber {
+  id          String   @id
+  name        String
+  description String?
+  webhookUrl  String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  // Configuration
+  maxRetries      Int     @default(3)
+  retryBackoffMs  Int     @default(1000)
+  
+  offsets          SubscriberOffset[]
+  deadLetterEvents DeadLetterEvent[]
+  auditLogs        AuditLog[]
+
+  @@index([isActive])
+}
+
+model SubscriberOffset {
+  id               Int      @id @default(autoincrement())
+  subscriberId     String
+  lastEventId      Int
+  lastProcessedAt  DateTime @default(now())
+  
+  subscriber Subscriber @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+
+  @@unique([subscriberId])
+  @@index([subscriberId, lastEventId])
+}
+
+model DeadLetterEvent {
+  id            Int      @id @default(autoincrement())
+  subscriberId  String
+  eventId       Int
+  eventType     String
+  eventData     String   @db.Text
+  error         String   @db.Text
+  retryCount    Int      @default(0)
+  createdAt     DateTime @default(now())
+  processedAt   DateTime?
+  
+  subscriber Subscriber @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+  event      Event      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([subscriberId, createdAt])
+  @@index([eventId])
+  @@index([processedAt])
+}
+
+model AuditLog {
+  id           Int      @id @default(autoincrement())
+  eventId      Int?
+  subscriberId String?
+  action       String
+  status       String
+  details      String?  @db.Text
+  createdAt    DateTime @default(now())
+  
+  event      Event?      @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  subscriber Subscriber? @relation(fields: [subscriberId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
+  @@index([subscriberId])
+  @@index([createdAt])
+  @@index([action, status])
+} 

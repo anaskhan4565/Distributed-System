@@ -1,0 +1,29 @@
+{
+  "name": "distributed-event-system",
+  "version": "1.0.0",
+  "description": "Distributed event system with RabbitMQ, PostgreSQL, and PrismaORM",
+  "main": "index.js",
+  "scripts": {
+    "publisher": "node src/publisher/server.js",
+    "subscriber": "node src/subscriber/server.js",
+    "prisma:generate": "prisma generate",
+    "prisma:migrate": "prisma migrate dev",
+    "prisma:studio": "prisma studio",
+    "cleanup": "node scripts/cleanup-events.js",
+    "test:event": "bash scripts/test-event.sh"
+  },
+  "keywords": ["rabbitmq", "postgresql", "prisma", "events", "distributed"],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@prisma/client": "^5.7.0",
+    "amqplib": "^0.10.3",
+    "dotenv": "^16.3.1",
+    "express": "^4.18.2",
+    "swagger-jsdoc": "^6.2.8",
+    "swagger-ui-express": "^5.0.0"
+  },
+  "devDependencies": {
+    "prisma": "^5.7.0"
+  }
+} 
