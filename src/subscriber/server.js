@@ -13,17 +13,21 @@ const { logAudit } = require('../utils/audit');
 
 const SUBSCRIBER_ID = process.env.SUBSCRIBER_ID || 'subscriber-1';
 const EVENT_REPLAY_INTERVAL_MS = parseInt(process.env.EVENT_REPLAY_INTERVAL_MS) || 300000; // 5 minutes default
+const GAP_DETECTION_ENABLED = process.env.GAP_DETECTION_ENABLED !== 'false'; // Enabled by default
 
 let subscriberConfig = null;
 let currentOffset = 0;
 let processing = false;
+let eventBuffer = []; // Buffer for out-of-order events
+let gapDetected = false;
 
 /**
  * Process an event with retry and DLQ support
  * @param {Object} eventMessage - Event message
  * @param {boolean} fromRabbitMQ - Whether event came from RabbitMQ or replay
+ * @param {boolean} skipOrderCheck - Skip order checking (used during replay)
  */
-async function processEventWithRetry(eventMessage, fromRabbitMQ = true) {
+async function processEventWithRetry(eventMessage, fromRabbitMQ = true, skipOrderCheck = false) {
   const { event, data, timestamp, eventId } = eventMessage;
   
   try {
@@ -47,8 +51,17 @@ async function processEventWithRetry(eventMessage, fromRabbitMQ = true) {
       }
     );
 
-    // Successfully processed - update offset
-    if (eventId && eventId > currentOffset) {
+    // Successfully processed - update offset ONLY if in sequential order
+    if (eventId && eventId === currentOffset + 1) {
+      await updateSubscriberOffset(SUBSCRIBER_ID, eventId);
+      currentOffset = eventId;
+    } else if (eventId && eventId > currentOffset + 1 && !skipOrderCheck) {
+      // Gap detected! This event is out of order
+      console.warn(`⚠️  GAP DETECTED: Expected event ${currentOffset + 1}, received ${eventId}`);
+      console.warn(`⚠️  Event ${eventId} will NOT be processed yet. Offset remains at ${currentOffset}`);
+      return false; // Indicate event was not committed
+    } else if (skipOrderCheck && eventId && eventId > currentOffset) {
+      // During replay, we can safely update offset
       await updateSubscriberOffset(SUBSCRIBER_ID, eventId);
       currentOffset = eventId;
     }
@@ -61,6 +74,8 @@ async function processEventWithRetry(eventMessage, fromRabbitMQ = true) {
       status: 'success',
       details: { eventType: event, fromRabbitMQ }
     });
+
+    return true; // Event successfully committed
 
   } catch (error) {
     // All retries failed - send to DLQ
@@ -75,11 +90,14 @@ async function processEventWithRetry(eventMessage, fromRabbitMQ = true) {
       retryCount: subscriberConfig?.maxRetries || 3
     });
 
-    // Still update offset to avoid getting stuck
-    if (eventId && eventId > currentOffset) {
+    // For DLQ events, we still need to handle offset carefully
+    // Only skip if it's during replay or if we want to continue despite failures
+    if (skipOrderCheck && eventId && eventId > currentOffset) {
       await updateSubscriberOffset(SUBSCRIBER_ID, eventId);
       currentOffset = eventId;
     }
+    
+    return false; // Event failed
   }
 }
 
@@ -134,9 +152,107 @@ async function processEvent(eventMessage) {
 }
 
 /**
- * Replay missed events from PostgreSQL
+ * Process buffered events that are now in order after replay
  */
-async function replayMissedEvents() {
+async function processBufferedEvents() {
+  if (eventBuffer.length === 0) {
+    return;
+  }
+
+  console.log(`Processing ${eventBuffer.length} buffered events...`);
+  
+  // Sort buffer by eventId
+  eventBuffer.sort((a, b) => a.eventId - b.eventId);
+  
+  const processedIds = [];
+  
+  for (const bufferedEvent of eventBuffer) {
+    if (bufferedEvent.eventId === currentOffset + 1) {
+      console.log(`Processing buffered event ${bufferedEvent.eventId}`);
+      const success = await processEventWithRetry(bufferedEvent, true, true);
+      if (success) {
+        processedIds.push(bufferedEvent.eventId);
+      }
+    } else if (bufferedEvent.eventId <= currentOffset) {
+      // Already processed during replay
+      console.log(`Buffered event ${bufferedEvent.eventId} already processed, removing from buffer`);
+      processedIds.push(bufferedEvent.eventId);
+    } else {
+      // Still a gap, keep in buffer
+      break;
+    }
+  }
+  
+  // Remove processed events from buffer
+  eventBuffer = eventBuffer.filter(e => !processedIds.includes(e.eventId));
+  
+  if (eventBuffer.length > 0) {
+    console.log(`${eventBuffer.length} events still buffered (gaps remain)`);
+  } else {
+    console.log('All buffered events processed successfully');
+  }
+}
+
+/**
+ * Handle incoming event with gap detection
+ * @param {Object} eventMessage - Event message from RabbitMQ
+ */
+async function handleIncomingEvent(eventMessage) {
+  const { eventId } = eventMessage;
+  
+  if (!GAP_DETECTION_ENABLED) {
+    // Legacy behavior: process immediately without order checking
+    await processEventWithRetry(eventMessage, true, true);
+    return;
+  }
+  
+  // Check if this is the next expected event
+  if (eventId === currentOffset + 1) {
+    // Perfect! This is in order
+    const success = await processEventWithRetry(eventMessage, true, false);
+    
+    if (success) {
+      // After processing, check if we can process any buffered events
+      await processBufferedEvents();
+    }
+    
+  } else if (eventId > currentOffset + 1) {
+    // Gap detected! We're missing events
+    console.warn(`⚠️  GAP DETECTED: Expected event ${currentOffset + 1}, received ${eventId}`);
+    console.warn(`⚠️  Missing events: ${currentOffset + 1} to ${eventId - 1}`);
+    
+    // Buffer this out-of-order event
+    eventBuffer.push(eventMessage);
+    console.log(`Event ${eventId} buffered. Buffer size: ${eventBuffer.length}`);
+    
+    // Trigger immediate replay if not already triggered
+    if (!gapDetected && !processing) {
+      gapDetected = true;
+      console.log('🚨 Triggering immediate replay to fill gap...');
+      
+      // Don't await - let replay happen in background
+      setImmediate(() => replayMissedEvents(true));
+    }
+    
+  } else {
+    // eventId <= currentOffset - already processed (duplicate)
+    console.log(`Duplicate event ${eventId} received (already processed). Ignoring.`);
+    
+    await logAudit({
+      eventId,
+      subscriberId: SUBSCRIBER_ID,
+      action: 'EVENT_DUPLICATE',
+      status: 'ignored',
+      details: { currentOffset, reason: 'Already processed' }
+    });
+  }
+}
+
+/**
+ * Replay missed events from PostgreSQL
+ * @param {boolean} immediate - If true, triggered by gap detection (high priority)
+ */
+async function replayMissedEvents(immediate = false) {
   if (processing) {
     console.log('Replay already in progress, skipping...');
     return;
@@ -145,6 +261,9 @@ async function replayMissedEvents() {
   processing = true;
 
   try {
+    if (immediate) {
+      console.log('🚨 IMMEDIATE REPLAY TRIGGERED (Gap detected)');
+    }
     console.log('===========================');
     console.log('Checking for missed events...');
     console.log(`Current offset: ${currentOffset}`);
@@ -152,7 +271,7 @@ async function replayMissedEvents() {
     const missedEvents = await fetchMissedEventsForSubscriber(SUBSCRIBER_ID, currentOffset);
     
     if (missedEvents.length > 0) {
-      console.log(`Found ${missedEvents.length} missed events. Replaying...`);
+      console.log(`Found ${missedEvents.length} missed events. Replaying in order...`);
       
       for (const event of missedEvents) {
         try {
@@ -164,7 +283,8 @@ async function replayMissedEvents() {
             replayed: true
           };
           
-          await processEventWithRetry(eventMessage, false);
+          // Process with skipOrderCheck = true during replay
+          await processEventWithRetry(eventMessage, false, true);
           
         } catch (error) {
           console.error(`Error replaying event ${event.id}:`, error.message);
@@ -173,11 +293,19 @@ async function replayMissedEvents() {
       }
       
       console.log(`Replay completed. Current offset: ${currentOffset}`);
+      
+      // After replay, process any buffered events that are now in order
+      await processBufferedEvents();
+      
     } else {
       console.log('No missed events found');
     }
     
     console.log('===========================');
+    
+    // Reset gap flag after successful replay
+    gapDetected = false;
+    
   } catch (error) {
     console.error('Error during event replay:', error.message);
   } finally {
@@ -214,6 +342,8 @@ async function startSubscriber() {
     console.log(`ID: ${SUBSCRIBER_ID}`);
     console.log(`Max Retries: ${subscriberConfig.maxRetries}`);
     console.log(`Retry Backoff: ${subscriberConfig.retryBackoffMs}ms`);
+    console.log(`Gap Detection: ${GAP_DETECTION_ENABLED ? '✅ ENABLED' : '❌ DISABLED'}`);
+    console.log(`Replay Interval: ${EVENT_REPLAY_INTERVAL_MS / 1000}s`);
     console.log('===========================');
 
     // Get current offset
@@ -228,8 +358,8 @@ async function startSubscriber() {
     const queueName = `${SUBSCRIBER_ID}-queue`;
     
     await subscribeToEvents(queueName, async (eventMessage) => {
-      // Process event with retry and DLQ support
-      await processEventWithRetry(eventMessage, true);
+      // Handle event with gap detection and ordering
+      await handleIncomingEvent(eventMessage);
     });
 
     console.log('Subscriber is now listening for events...');
